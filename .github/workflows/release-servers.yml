@@ -8,19 +8,46 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Tag name for the manual release (e.g. v8)"
+        description: "Existing v* tag to build and publish (e.g. v8)"
         required: true
-        default: "v8"
+        type: string
 
 concurrency:
-  group: release-servers-${{ github.ref }}
+  group: release-servers-${{ inputs.release_tag || github.ref_name }}
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
 
 jobs:
+  resolve-tag:
+    if: github.event.deleted != true
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+    - name: Pin the release tag to a commit
+      id: resolve
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        if [[ ! "$RELEASE_TAG" =~ ^v[A-Za-z0-9._+-]+$ ]] || ! git check-ref-format "refs/tags/$RELEASE_TAG"; then
+          echo "::error::Expected a version tag such as v8 or v8.1.0-rc1"
+          exit 1
+        fi
+        # A manual dispatch can run from a branch. Resolve the tag, not that branch.
+        sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$RELEASE_TAG" --jq .sha)
+        if [[ ! "$sha" =~ ^[0-9a-f]{40}$ || ( "$GITHUB_EVENT_NAME" == push && "$sha" != "$GITHUB_SHA" ) ]]; then
+          echo "::error::The release tag does not match the expected commit"
+          exit 1
+        fi
+        echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   tests:
+    needs: resolve-tag
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -39,6 +66,8 @@ jobs:
     steps:
     - uses: actions/checkout@v5
       with:
+        ref: ${{ needs.resolve-tag.outputs.sha }}
+        persist-credentials: false
         submodules: recursive
 
     - name: Prepare Linux
@@ -75,7 +104,7 @@ jobs:
         cmake --build . --config Release --target run_tests
 
   build-server:
-    needs: tests
+    needs: [resolve-tag, tests]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -84,22 +113,24 @@ jobs:
           - name: linux-x86_64
             os: ubuntu-22.04
             cmake-args: -G Ninja
-            artifact: DDNet-Server
             asset: aegis-server-linux-x86_64
+            extension: tar.gz
           - name: windows-x64-msvc
             os: windows-latest
             cmake-args: -A x64
-            artifact: DDNet-Server.exe
             asset: aegis-server-windows-x64
+            extension: zip
           - name: macos-arm64
             os: macos-15
             cmake-args: -G Ninja
-            artifact: DDNet-Server
             asset: aegis-server-macos-arm64
+            extension: tar.gz
 
     steps:
     - uses: actions/checkout@v5
       with:
+        ref: ${{ needs.resolve-tag.outputs.sha }}
+        persist-credentials: false
         submodules: recursive
 
     - name: Prepare Linux
@@ -134,60 +165,71 @@ jobs:
         cd release
         cmake --build . --config Release --target game-server -j 2
 
-    - name: Stage artifact (Unix)
-      if: ${{ !contains(matrix.os, 'windows') }}
+    - name: Fetch the workflow's packager for tags that predate it
+      if: github.event_name == 'workflow_dispatch' && hashFiles('scripts/package_server.py') == ''
+      uses: actions/checkout@v5
+      with:
+        ref: ${{ github.sha }}
+        path: .release-tools
+        sparse-checkout: scripts/package_server.py
+        sparse-checkout-cone-mode: false
+        persist-credentials: false
+
+    - name: Stage artifact
       shell: bash
       run: |
-        cd release
-        mkdir -p pkg
-        cp "${{ matrix.artifact }}" pkg/
-        cp -r ../data ../deploy pkg/
-        cp ../README.md ../PORTING.md ../license.txt ../storage.cfg pkg/
-        tar -C pkg -czf "../${{ matrix.asset }}.tar.gz" .
-
-    - name: Stage artifact (Windows)
-      if: contains(matrix.os, 'windows')
-      shell: pwsh
-      run: |
-        cd release
-        $exe = Get-ChildItem -Recurse -Filter "${{ matrix.artifact }}" | Select-Object -First 1
-        New-Item -ItemType Directory -Force -Path pkg | Out-Null
-        Copy-Item $exe.FullName pkg\
-        Copy-Item -Path ..\data, ..\deploy -Destination pkg\ -Recurse
-        Copy-Item -Path ..\README.md, ..\PORTING.md, ..\license.txt, ..\storage.cfg -Destination pkg\
-        Compress-Archive -Path pkg\* -DestinationPath "..\${{ matrix.asset }}.zip" -Force
+        packager=scripts/package_server.py
+        if [[ ! -f "$packager" ]]; then
+          packager=.release-tools/$packager
+        fi
+        ${{ runner.os == 'Windows' && 'python' || 'python3' }} "$packager" release "${{ matrix.asset }}"
 
     - name: Upload build artifact
       uses: actions/upload-artifact@v4
       with:
         name: ${{ matrix.asset }}
-        path: |
-          ${{ matrix.asset }}.tar.gz
-          ${{ matrix.asset }}.zip
+        path: ${{ matrix.asset }}.${{ matrix.extension }}
         if-no-files-found: error
 
   release:
-    needs: build-server
+    needs: [resolve-tag, build-server]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
-    - name: Download all artifacts
+    - name: Download server artifacts
       uses: actions/download-artifact@v4
       with:
+        pattern: aegis-server-*
+        merge-multiple: true
         path: dist
 
-    - name: Flatten artifacts
+    - name: Require all three archives and generate checksums
       run: |
-        mkdir -p release-assets
-        find dist -type f \( -name "*.tar.gz" -o -name "*.zip" \) -exec cp {} release-assets/ \;
+        mkdir release-assets
+        cp dist/aegis-server-linux-x86_64.tar.gz \
+           dist/aegis-server-macos-arm64.tar.gz \
+           dist/aegis-server-windows-x64.zip release-assets/
         cd release-assets
-        sha256sum *.tar.gz *.zip > SHA256SUMS
-        ls -la
+        sha256sum -- *.tar.gz *.zip > SHA256SUMS
+
+    - name: Verify the tag still points to the tested commit
+      env:
+        GH_TOKEN: ${{ github.token }}
+        EXPECTED_SHA: ${{ needs.resolve-tag.outputs.sha }}
+      run: |
+        sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$RELEASE_TAG" --jq .sha)
+        if [[ "$sha" != "$EXPECTED_SHA" ]]; then
+          echo "::error::The release tag moved during the build"
+          exit 1
+        fi
 
     - name: Create GitHub Release
       uses: softprops/action-gh-release@v2
       with:
-        tag_name: ${{ github.event.inputs.release_tag || github.ref_name }}
-        name: Aegis anti-DDoS server ${{ github.event.inputs.release_tag || github.ref_name }}
+        tag_name: ${{ env.RELEASE_TAG }}
+        target_commitish: ${{ needs.resolve-tag.outputs.sha }}
+        name: Aegis anti-DDoS server ${{ env.RELEASE_TAG }}
         draft: false
         prerelease: false
         generate_release_notes: true

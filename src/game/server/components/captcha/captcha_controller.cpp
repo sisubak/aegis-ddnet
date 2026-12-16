@@ -4,6 +4,7 @@
 #include "captcha_map.h"
 #include "captcha_session.h"
 
+#include <base/log.h>
 #include <base/time.h>
 
 #include <engine/server.h>
@@ -13,6 +14,9 @@
 #include <game/server/gamecontext.h>
 #include <game/server/gameworld.h>
 #include <game/server/player.h>
+
+#include <string>
+#include <vector>
 
 namespace
 {
@@ -165,9 +169,13 @@ void CCaptchaController::by_utf8xbot_8802_tick(CGameContext *pGameServer)
 
 	if(m_Role == 0)
 	{
+		std::vector<std::string> vIps;
 		char aIp[NETADDR_MAXSTRSIZE];
 		while(m_Ipc.by_utf8xbot_5503_poll(aIp, sizeof(aIp), g_Config.m_SvCaptchaSrvIpcSecret))
-			CCaptchaSession::WriteWhitelist(g_Config.m_SvCaptchaSrvIpcPath, aIp, time_timestamp(), g_Config.m_SvCaptchaSrvWhitelistMax, g_Config.m_SvCaptchaSrvWhitelistTtlSec);
+			vIps.emplace_back(aIp);
+
+		if(!vIps.empty() && !CCaptchaSession::WriteWhitelistBatch(g_Config.m_SvCaptchaSrvIpcPath, vIps, time_timestamp(), g_Config.m_SvCaptchaSrvWhitelistMax, g_Config.m_SvCaptchaSrvWhitelistTtlSec))
+			log_error("captcha", "failed to update whitelist '%s'", g_Config.m_SvCaptchaSrvIpcPath);
 		return;
 	}
 

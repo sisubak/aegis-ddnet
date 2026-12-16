@@ -4,13 +4,20 @@
 #include <base/io.h>
 #include <base/str.h>
 
+#include <engine/shared/datafile.h>
+#include <engine/storage.h>
+
+#include <game/mapitems.h>
 #include <game/server/components/captcha/captcha_gate.h>
+#include <game/server/components/captcha/captcha_map.h>
 #include <game/server/components/captcha/captcha_session.h>
 
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <iterator>
 #include <string>
+#include <vector>
 
 static std::string by_utf8xbot_ReadFile(const char *pPath)
 {
@@ -24,6 +31,24 @@ static std::string by_utf8xbot_ReadFile(const char *pPath)
 		Read = 0;
 	aBuf[Read] = 0;
 	return std::string(aBuf);
+}
+
+TEST(Captcha, LobbyMapInFreshServerStorage)
+{
+	CTestInfo Info;
+	Info.m_DeleteTestStorageFilesOnSuccess = true;
+	auto pStorage = Info.CreateTestStorage();
+	ASSERT_NE(pStorage, nullptr);
+	ASSERT_FALSE(pStorage->FolderExists("maps", IStorage::TYPE_SAVE));
+
+	// The first launch must create the directory; the next must reuse it.
+	ASSERT_TRUE(CCaptchaMap::Generate(pStorage.get(), "captcha_lobby"));
+	ASSERT_TRUE(pStorage->FileExists("maps/captcha_lobby.map", IStorage::TYPE_SAVE));
+	ASSERT_TRUE(CCaptchaMap::Generate(pStorage.get(), "captcha_lobby"));
+
+	CDataFileReader Reader;
+	ASSERT_TRUE(Reader.Open(pStorage.get(), "maps/captcha_lobby.map", IStorage::TYPE_SAVE));
+	EXPECT_NE(Reader.FindItem(MAPITEMTYPE_LAYER, 0), nullptr);
 }
 
 TEST(Captcha, CodeGeneration)
@@ -167,6 +192,82 @@ TEST(Captcha, WhitelistSizeCap)
 	EXPECT_FALSE(fs_remove(Info.m_aFilename));
 }
 
+TEST(Captcha, WhitelistBatchRefreshesAndPrunes)
+{
+	CTestInfo Info;
+	const char *pPath = Info.m_aFilename;
+	CCaptchaSession::WriteWhitelist(pPath, "192.0.2.1", 99, 0, 0);
+	CCaptchaSession::WriteWhitelist(pPath, "192.0.2.2", 100, 0, 0);
+	CCaptchaSession::WriteWhitelist(pPath, "192.0.2.3", 101, 0, 0);
+	// Prime the cache in the same second as the batch.
+	EXPECT_TRUE(CCaptchaSession::IsWhitelisted(pPath, "192.0.2.1", 110, 0));
+
+	EXPECT_TRUE(CCaptchaSession::WriteWhitelistBatch(pPath, {"192.0.2.4", "192.0.2.5", "192.0.2.4", "192.0.2.3"}, 110, 0, 10));
+	std::string Content = by_utf8xbot_ReadFile(pPath);
+	std::erase(Content, '\r');
+	EXPECT_EQ(Content, "192.0.2.2 100\n192.0.2.5 110\n192.0.2.4 110\n192.0.2.3 110\n");
+	EXPECT_FALSE(CCaptchaSession::IsWhitelisted(pPath, "192.0.2.1", 110, 0));
+	EXPECT_TRUE(CCaptchaSession::IsWhitelisted(pPath, "192.0.2.5", 110, 10));
+	EXPECT_TRUE(CCaptchaSession::IsWhitelisted(pPath, "192.0.2.3", 120, 10));
+	EXPECT_FALSE(CCaptchaSession::IsWhitelisted(pPath, "192.0.2.3", 121, 10));
+
+	EXPECT_FALSE(fs_remove(pPath));
+}
+
+TEST(Captcha, WhitelistBatchCapsAfterDeduplication)
+{
+	CTestInfo Info;
+	const char *pPath = Info.m_aFilename;
+	CCaptchaSession::WriteWhitelist(pPath, "192.0.2.1", 100, 2, 0);
+	EXPECT_TRUE(CCaptchaSession::IsWhitelisted(pPath, "192.0.2.1", 110, 0));
+
+	EXPECT_TRUE(CCaptchaSession::WriteWhitelistBatch(pPath, {"192.0.2.2", "192.0.2.3", "192.0.2.3"}, 110, 2, 0));
+	EXPECT_FALSE(CCaptchaSession::IsWhitelisted(pPath, "192.0.2.1", 110, 0));
+	EXPECT_TRUE(CCaptchaSession::IsWhitelisted(pPath, "192.0.2.2", 110, 0));
+	EXPECT_TRUE(CCaptchaSession::IsWhitelisted(pPath, "192.0.2.3", 110, 0));
+	std::string Content = by_utf8xbot_ReadFile(pPath);
+	std::erase(Content, '\r');
+	EXPECT_EQ(Content, "192.0.2.2 110\n192.0.2.3 110\n");
+
+	EXPECT_FALSE(fs_remove(pPath));
+}
+
+TEST(Captcha, WhitelistBatchEmptyOrInvalidDoesNotChangeFile)
+{
+	CTestInfo Info;
+	const char *pPath = Info.m_aFilename;
+	CCaptchaSession::WriteWhitelist(pPath, "192.0.2.1", 100, 0, 0);
+	const std::string Original = by_utf8xbot_ReadFile(pPath);
+	EXPECT_FALSE(Original.empty());
+
+	EXPECT_TRUE(CCaptchaSession::WriteWhitelistBatch(pPath, {}, 110, 0, 1));
+	EXPECT_EQ(by_utf8xbot_ReadFile(pPath), Original);
+	EXPECT_FALSE(CCaptchaSession::WriteWhitelistBatch(pPath, {"192.0.2.2", ""}, 110, 0, 1));
+	EXPECT_EQ(by_utf8xbot_ReadFile(pPath), Original);
+
+	EXPECT_FALSE(fs_remove(pPath));
+}
+
+TEST(Captcha, WhitelistBatchWriteFailurePreservesFileAndCache)
+{
+	CTestInfo Info;
+	const char *pPath = Info.m_aFilename;
+	CCaptchaSession::WriteWhitelist(pPath, "192.0.2.1", 100, 1, 0);
+	const std::string Original = by_utf8xbot_ReadFile(pPath);
+	EXPECT_TRUE(CCaptchaSession::IsWhitelisted(pPath, "192.0.2.1", 110, 0));
+
+	// A directory at the temporary file path fails even for privileged test users.
+	const std::string TempPath = std::string(pPath) + ".tmp";
+	ASSERT_FALSE(fs_makedir(TempPath.c_str()));
+	EXPECT_FALSE(CCaptchaSession::WriteWhitelistBatch(pPath, {"192.0.2.2"}, 110, 1, 0));
+	EXPECT_EQ(by_utf8xbot_ReadFile(pPath), Original);
+	EXPECT_TRUE(CCaptchaSession::IsWhitelisted(pPath, "192.0.2.1", 110, 0));
+	EXPECT_FALSE(CCaptchaSession::IsWhitelisted(pPath, "192.0.2.2", 110, 0));
+
+	EXPECT_FALSE(fs_removedir(TempPath.c_str()));
+	EXPECT_FALSE(fs_remove(pPath));
+}
+
 TEST(Captcha, GateConcurrencyAndQueue)
 {
 	CCaptchaGate Gate;
@@ -200,4 +301,56 @@ TEST(Captcha, GateQueueOverflowAndPromote)
 	EXPECT_EQ(vActivated[0], 1);
 	EXPECT_TRUE(Gate.by_utf8xbot_9053_is_active(1));
 	EXPECT_EQ(Gate.by_utf8xbot_1927(1), 0);
+}
+
+TEST(Captcha, GateRejoiningClientGoesToBackOfQueue)
+{
+	CCaptchaGate Gate;
+	EXPECT_EQ(Gate.by_utf8xbot_9050_admit(0, 10, 1, 2), (int)CCaptchaGate::ADMIT_ACTIVATED);
+	EXPECT_EQ(Gate.by_utf8xbot_9050_admit(2, 20, 1, 2), (int)CCaptchaGate::ADMIT_QUEUED);
+	EXPECT_EQ(Gate.by_utf8xbot_9050_admit(7, 30, 1, 2), (int)CCaptchaGate::ADMIT_QUEUED);
+
+	// Duplicate admissions must not reset a timer or move a waiting client.
+	EXPECT_EQ(Gate.by_utf8xbot_9050_admit(0, 40, 1, 2), (int)CCaptchaGate::ADMIT_KNOWN);
+	EXPECT_EQ(Gate.by_utf8xbot_9055_start_time(0), 10);
+	EXPECT_EQ(Gate.by_utf8xbot_9050_admit(2, 40, 1, 2), (int)CCaptchaGate::ADMIT_KNOWN);
+	EXPECT_EQ(Gate.by_utf8xbot_1927(2), 1);
+	Gate.by_utf8xbot_9046(2);
+	EXPECT_EQ(Gate.by_utf8xbot_1927(7), 1);
+	EXPECT_EQ(Gate.by_utf8xbot_9050_admit(2, 50, 1, 2), (int)CCaptchaGate::ADMIT_QUEUED);
+	EXPECT_EQ(Gate.by_utf8xbot_1927(2), 2);
+
+	Gate.by_utf8xbot_9046(0);
+	std::vector<int> vActivated;
+	Gate.by_utf8xbot_9051_promote(60, 2, vActivated);
+	const std::vector<int> vExpected = {7, 2};
+	EXPECT_EQ(vActivated, vExpected);
+	EXPECT_EQ(Gate.by_utf8xbot_9054_active_count(), 2);
+}
+
+TEST(Captcha, GateTimeoutStartsOnPromotion)
+{
+	CCaptchaGate Gate;
+	EXPECT_EQ(Gate.by_utf8xbot_9050_admit(0, 10, 2, 1), (int)CCaptchaGate::ADMIT_ACTIVATED);
+	EXPECT_EQ(Gate.by_utf8xbot_9050_admit(1, 20, 2, 1), (int)CCaptchaGate::ADMIT_ACTIVATED);
+	EXPECT_EQ(Gate.by_utf8xbot_9050_admit(2, 20, 2, 1), (int)CCaptchaGate::ADMIT_QUEUED);
+
+	int aTimedOut[3];
+	auto CollectTimeouts = [&](int64_t Now) {
+		return Gate.by_utf8xbot_9052_collect_timeouts(Now, 10, 2, aTimedOut, std::size(aTimedOut));
+	};
+	EXPECT_EQ(CollectTimeouts(30), 0);
+	ASSERT_EQ(CollectTimeouts(31), 1);
+	EXPECT_EQ(aTimedOut[0], 0);
+	Gate.by_utf8xbot_9046(aTimedOut[0]);
+	std::vector<int> vActivated;
+	Gate.by_utf8xbot_9051_promote(31, 2, vActivated);
+	EXPECT_EQ(Gate.by_utf8xbot_9055_start_time(2), 31);
+
+	// The promoted client still has time when the second client expires.
+	ASSERT_EQ(CollectTimeouts(51), 1);
+	EXPECT_EQ(aTimedOut[0], 1);
+	Gate.by_utf8xbot_9046(aTimedOut[0]);
+	ASSERT_EQ(CollectTimeouts(52), 1);
+	EXPECT_EQ(aTimedOut[0], 2);
 }
