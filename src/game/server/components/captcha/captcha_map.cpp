@@ -1,5 +1,6 @@
 #include "captcha_map.h"
 
+#include <base/log.h>
 #include <base/str.h>
 
 #include <engine/shared/datafile.h>
@@ -15,9 +16,13 @@ bool CCaptchaMap::Generate(IStorage *pStorage, const char *pMapName)
 	char aFile[256];
 	str_format(aFile, sizeof(aFile), "maps/%s.map", pMapName);
 
+	// Server-only storage does not create the client's writable maps directory.
 	CDataFileWriter Writer;
-	if(!Writer.Open(pStorage, aFile))
+	if(!pStorage->CreateFolder("maps", IStorage::TYPE_SAVE) || !Writer.Open(pStorage, aFile))
+	{
+		log_warn("captcha", "could not create lobby map '%s', using the configured server map instead", aFile);
 		return false;
+	}
 
 	CMapItemVersion Version;
 	Version.m_Version = 1;

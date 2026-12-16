@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <vector>
 
 class CCaptchaSession
 {
@@ -32,6 +34,8 @@ public:
 	int by_utf8xbot_J(int64_t Now, int64_t Freq);
 
 	static void WriteWhitelist(const char *pPath, const char *pIp, int64_t NowUnix, int MaxEntries, int TtlSec);
+	// Apply a tick's updates in last-occurrence order. Update the cache only after the file is replaced.
+	[[nodiscard]] static bool WriteWhitelistBatch(const char *pPath, const std::vector<std::string> &vIps, int64_t NowUnix, int MaxEntries, int TtlSec);
 	static bool IsWhitelisted(const char *pPath, const char *pIp, int64_t NowUnix, int TtlSec);
 
 	enum

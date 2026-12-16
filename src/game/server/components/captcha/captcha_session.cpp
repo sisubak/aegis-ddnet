@@ -3,9 +3,11 @@
 #include <base/fs.h>
 #include <base/secure.h>
 
-#include <string>
+#include <cerrno>
+#include <deque>
+#include <string_view>
 #include <unordered_map>
-#include <vector>
+#include <utility>
 
 CCaptchaSession::CCaptchaSession()
 {
@@ -139,12 +141,17 @@ namespace
 	bool s_Loaded = false;
 	int64_t s_LastCheck = 0;
 
-	void by_utf8xbot_8120_read_entries(const char *pPath, std::vector<SWlEntry> &vOut)
+	bool IsExpired(int64_t Timestamp, int64_t NowUnix, int TtlSec)
 	{
-		vOut.clear();
+		return TtlSec > 0 && Timestamp < NowUnix && (uint64_t)NowUnix - (uint64_t)Timestamp > (uint64_t)TtlSec;
+	}
+
+	template<typename F>
+	bool ReadWhitelistEntries(const char *pPath, F OnEntry)
+	{
 		FILE *pFile = fopen(pPath, "r");
 		if(!pFile)
-			return;
+			return errno == ENOENT;
 		char aLine[256];
 		while(fgets(aLine, sizeof(aLine), pFile))
 		{
@@ -167,43 +174,59 @@ namespace
 				Entry.m_Ts = 0;
 			}
 			if(!Entry.m_Ip.empty())
-				vOut.push_back(Entry);
+				OnEntry(std::move(Entry));
 		}
-		fclose(pFile);
+		const bool Ok = !ferror(pFile);
+		return fclose(pFile) == 0 && Ok;
 	}
 }
 
 void CCaptchaSession::WriteWhitelist(const char *pPath, const char *pIp, int64_t NowUnix, int MaxEntries, int TtlSec)
 {
-	if(!pPath || !pIp || !*pIp)
-		return;
+	if(pIp)
+		(void)WriteWhitelistBatch(pPath, {pIp}, NowUnix, MaxEntries, TtlSec);
+}
 
-	std::vector<SWlEntry> vEntries;
-	by_utf8xbot_8120_read_entries(pPath, vEntries);
+bool CCaptchaSession::WriteWhitelistBatch(const char *pPath, const std::vector<std::string> &vIps, int64_t NowUnix, int MaxEntries, int TtlSec)
+{
+	if(!pPath || !*pPath)
+		return false;
+	if(vIps.empty())
+		return true;
 
-	std::vector<SWlEntry> vKept;
-	vKept.reserve(vEntries.size() + 1);
-	for(const SWlEntry &E : vEntries)
+	// Repeated admissions refresh an address and move it to the end of the file.
+	std::unordered_map<std::string_view, size_t> LastIndex;
+	for(size_t i = 0; i < vIps.size(); i++)
 	{
-		if(E.m_Ip == pIp)
-			continue;
-		if(TtlSec > 0 && (NowUnix - E.m_Ts) > (int64_t)TtlSec)
-			continue;
-		vKept.push_back(E);
+		const std::string &Ip = vIps[i];
+		if(Ip.empty() || Ip.find_first_of(" \t\r\n") != std::string::npos || Ip.find('\0') != std::string::npos)
+			return false;
+		LastIndex[Ip] = i;
 	}
 
-	SWlEntry New;
-	New.m_Ip = pIp;
-	New.m_Ts = NowUnix;
-	vKept.push_back(New);
-
-	if(MaxEntries > 0 && (int)vKept.size() > MaxEntries)
-		vKept.erase(vKept.begin(), vKept.begin() + ((int)vKept.size() - MaxEntries));
+	// Bound memory even when the file predates a reduction of the configured cap.
+	std::deque<SWlEntry> vKept;
+	auto Keep = [&](SWlEntry &&Entry) {
+		if(MaxEntries > 0 && vKept.size() >= (size_t)MaxEntries)
+			vKept.pop_front();
+		vKept.push_back(std::move(Entry));
+	};
+	const bool ReadOk = ReadWhitelistEntries(pPath, [&](SWlEntry &&Entry) {
+		if(!LastIndex.contains(Entry.m_Ip) && !IsExpired(Entry.m_Ts, NowUnix, TtlSec))
+			Keep(std::move(Entry));
+	});
+	if(!ReadOk)
+		return false;
+	for(size_t i = 0; i < vIps.size(); i++)
+	{
+		if(LastIndex.at(vIps[i]) == i)
+			Keep({vIps[i], NowUnix});
+	}
 
 	std::string TempPath = std::string(pPath) + ".tmp";
 	FILE *pFile = fopen(TempPath.c_str(), "w");
 	if(!pFile)
-		return;
+		return false;
 	bool Ok = true;
 	for(const SWlEntry &E : vKept)
 	{
@@ -218,16 +241,17 @@ void CCaptchaSession::WriteWhitelist(const char *pPath, const char *pIp, int64_t
 	if(!Ok || fs_rename(TempPath.c_str(), pPath) != 0)
 	{
 		(void)fs_remove(TempPath.c_str());
-		return;
+		return false;
 	}
 
 	if(s_Loaded && s_LoadedPath == pPath)
 	{
 		s_Whitelist.clear();
-		for(const SWlEntry &E : vKept)
-			s_Whitelist[E.m_Ip] = E.m_Ts;
+		for(SWlEntry &Entry : vKept)
+			s_Whitelist[std::move(Entry.m_Ip)] = Entry.m_Ts;
 		s_LastCheck = NowUnix;
 	}
+	return true;
 }
 
 bool CCaptchaSession::IsWhitelisted(const char *pPath, const char *pIp, int64_t NowUnix, int TtlSec)
@@ -239,10 +263,11 @@ bool CCaptchaSession::IsWhitelisted(const char *pPath, const char *pIp, int64_t 
 	{
 		s_LastCheck = NowUnix;
 		s_Whitelist.clear();
-		std::vector<SWlEntry> vEntries;
-		by_utf8xbot_8120_read_entries(pPath, vEntries);
-		for(const SWlEntry &E : vEntries)
-			s_Whitelist[E.m_Ip] = E.m_Ts;
+		const bool ReadOk = ReadWhitelistEntries(pPath, [](SWlEntry &&Entry) {
+			s_Whitelist[std::move(Entry.m_Ip)] = Entry.m_Ts;
+		});
+		if(!ReadOk)
+			s_Whitelist.clear();
 		s_LoadedPath = pPath;
 		s_Loaded = true;
 	}
@@ -252,7 +277,7 @@ bool CCaptchaSession::IsWhitelisted(const char *pPath, const char *pIp, int64_t 
 		return false;
 	if(It->second > NowUnix)
 		return false;
-	if(TtlSec > 0 && (NowUnix - It->second) > (int64_t)TtlSec)
+	if(IsExpired(It->second, NowUnix, TtlSec))
 		return false;
 	return true;
 }

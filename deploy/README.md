@@ -20,8 +20,9 @@
 только в пределах одной машины — это архитектурное ограничение (см. ниже про
 Docker, где это решается общим сетевым namespace).
 
-`sv_captcha_srv_ipc_secret` **обязан совпадать** у gate и game, и быть
-непустым — иначе сервер в captcha-режиме не стартует.
+Задай один и тот же непустой `sv_captcha_srv_ipc_secret` для gate и game.
+При пустом секрете сервер в captcha-режиме не стартует. Если секреты разные,
+оба процесса могут запуститься, но game не примет подтверждение от gate.
 
 ## Вариант A: Docker (рекомендуется)
 
@@ -44,12 +45,15 @@ docker compose up -d --build
 
 ## Вариант B: bare-metal из релизного архива
 
-Без Docker, из готового архива релиза (вкладка Releases, напр. `v8`):
+Без Docker, из готового архива релиза (вкладка Releases):
 
 1. Распакуй архив своей ОС так, чтобы рядом оказались `DDNet-Server` и `data/`:
    - Linux: `aegis-server-linux-x86_64.tar.gz`
    - Windows: `aegis-server-windows-x64.zip`
    - macOS: `aegis-server-macos-arm64.tar.gz`
+
+   На Windows оставь все DLL из архива рядом с `DDNet-Server.exe`.
+
 2. Скопируй в ту же папку файлы из `deploy/`: `storage.cfg`, `server.cfg`,
    `gate.cfg`, скрипты запуска и `gen-secret`.
 3. Сгенерируй общий секрет и rcon-пароль (пропишутся в оба конфига):

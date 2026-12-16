@@ -28,6 +28,7 @@ jobs:
           cmake-init-env: CXXFLAGS=-Werror
           package-file: "*-linux_x86_64.tar.xz"
         - name: ubuntu-22.04
+          server-asset: aegis-server-linux-x86_64
           os: ubuntu-22.04
           cmake-path: /usr/bin/
           cmake-args: -G "Unix Makefiles" -DTEST_MYSQL=ON -DPRECOMPILE_HEADERS=OFF
@@ -36,12 +37,14 @@ jobs:
           gtest-env: GTEST_FILTER=-*SQLite*
           package-file: "*-linux_x86_64.tar.xz"
         - name: macOS-latest
+          server-asset: aegis-server-macos-arm64
           os: macOS-latest
           cmake-args: -G Ninja
           cmake-args-release: -DIPO=ON
           cmake-init-env: CXXFLAGS=-Werror
           package-file: "*-macos.dmg"
         - name: windows-latest
+          server-asset: aegis-server-windows-x64
           os: windows-latest
           cmake-args: -A x64 -DEXCEPTION_HANDLING=ON -DVULKAN=ON
           cmake-init-env: CXXFLAGS=/WX LDFLAGS=/WX
@@ -207,6 +210,11 @@ jobs:
       run: |
         cd release
         ./DDNet-Server shutdown
+
+    - name: Verify Aegis server archive
+      if: matrix.server-asset != ''
+      shell: bash
+      run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/package_server.py release "${{ matrix.server-asset }}"
 
     - name: Build headless client
       if: ${{ !contains(matrix.os, 'ubuntu') }}
